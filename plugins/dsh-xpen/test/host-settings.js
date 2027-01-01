@@ -6,7 +6,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import * as plugin from '../index.js'
-import { resolvePreferences } from '../tunnel.js'
+import { Config as TunnelConfig, resolvePreferences } from '../tunnel.js'
 import { createVault } from '../vault.js'
 
 const requireHost = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'))
@@ -29,7 +29,7 @@ async function run() {
   Object.assign(process.env, { DSH_PROFILE_DIR: profile, DSH_PROFILE: 'web', DSH_HOME: temp })
   // Real settings service, in-memory editor. No user profile or real credential file is opened.
   let entry
-  ctx.provide('profileContext', { home: profile, name: 'web' })
+  ctx.provide('profileContext', { home: temp, dir: profile, name: 'web' })
   const loader = new Loader(ctx)
   loader.builtins.xpen = plugin
   ctx.provide('configEditor', {
@@ -45,6 +45,9 @@ async function run() {
   // Loader initialization may pin a native addon in its own Windows cache until process exit.
   // Only redirect the plugin's storage after the Harness runtime has initialized.
   process.env.LOCALAPPDATA = local
+  // The Host supplies profileContext; the shell's DSH_* variables need not exist here.
+  delete process.env.DSH_PROFILE
+  delete process.env.DSH_PROFILE_DIR
   await loader.root.create({ id: ns, name: 'cordis:xpen', config: initial })
   await loader.await()
   entry = loader.store[ns]
@@ -58,14 +61,18 @@ async function run() {
   const save = async (s, changes) => (await post({ op: 'save', revision: s.revision, instance: s.instance, ...s.value, ...changes })).json()
   assert.equal((await post({ op: 'status' }, { principal: { kind: 'guest' } })).status, 403)
   assert.equal(resolvePreferences(ctx, {}).secretSource, 'env')
+  assert.equal(resolvePreferences(ctx, TunnelConfig({})).publicPort, '')
+  assert.equal(resolvePreferences(ctx, TunnelConfig({ ...initial, publicPort: 18443 })).publicPort, 18443)
+  assert.throws(() => resolvePreferences(ctx, { publicPort: 18443 }))
   assert.equal(resolvePreferences(ctx, initial).secretKeyEnv, 'XPEN_DSH_SECRET_KEY')
   assert.throws(() => resolvePreferences(ctx, { server: initial.server }))
   const before = await status()
+  assert.equal(before.profile, 'web')
   assert.equal(before.value.secretSource, 'env')
   assert.equal(before.available, true)
   console.log('Cordis + owner-only Connection route, legacy and manual precedence: OK')
   const input = freshKey()
-  const first = await save(before, { secretSource: 'secure', action: 'replace', input })
+  const first = await save(before, { publicPort: '18443', secretSource: 'secure', action: 'replace', input })
   assert.ok(!first.error, first.error || 'save failed')
   assert.ok(first.revision > before.revision, 'settings revision did not advance')
   assert.ok(entry.options.config.credentialId, 'editor did not receive locator')
@@ -76,6 +83,11 @@ async function run() {
   assert.ok(!JSON.stringify([snapshot, first, ctx.settings.describe(), entry.options]).includes(input))
   const selected = resolvePreferences(ctx, {})
   assert.equal(selected.secretSource, 'secure')
+  assert.equal(selected.publicPort, '18443')
+  assert.equal(snapshot.value.publicPort, '18443')
+  assert.equal(resolvePreferences(ctx, initial).publicPort, undefined)
+  assert.ok(await createVault(ctx.get('profileContext')).read(selected.credentialId) === input)
+  Object.assign(process.env, { DSH_PROFILE_DIR: profile, DSH_PROFILE: 'web' })
   assert.ok(await createVault().read(selected.credentialId) === input)
   const paths = (await readdir(local, { recursive: true })).filter(p => p.endsWith('.dpapi'))
   assert.equal(paths.length, 1)
@@ -85,7 +97,8 @@ async function run() {
   process.env.DSH_PROFILE = 'desktop'
   await assert.rejects(createVault().read(selected.credentialId))
   process.env.DSH_PROFILE = 'web'
-  const kept = await save(snapshot, { clientName: 'changed', action: 'keep' })
+  const kept = await save(snapshot, { publicPort: '', action: 'keep' })
+  assert.equal(resolvePreferences(ctx, {}).publicPort, '')
   assert.ok(kept.configured && resolvePreferences(ctx, {}).credentialId === selected.credentialId)
   const replacement = freshKey()
   const changed = await save(kept, { action: 'replace', input: replacement })

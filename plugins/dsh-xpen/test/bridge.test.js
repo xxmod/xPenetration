@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 import { settings } from '../bridge.js'
 
@@ -8,17 +8,11 @@ const config = { server: 'tunnel.example.com:7000', clientName: '办公室-1', s
 const env = { XPEN_TEST: randomBytes(32).toString('hex') }
 const origin = 'https://web.example.test:18443'
 
-function host(root = origin, local = 'https://127.0.0.1:3080', decision = 'allow') {
+function host(root = origin, local = 'https://127.0.0.1:3080') {
   return {
     webServer: { getOrigin: () => local },
     webApp: { getAdvertisedUrl: () => root },
-    bail(subject, event, request, policy) {
-      assert.equal(subject, this.webServer)
-      assert.equal(event, 'webserver/authorize')
-      assert.equal(policy, 'anonymous')
-      assert.deepEqual(request.headers, { host: new URL(root).host, origin: new URL(root).origin })
-      return { kind: decision }
-    },
+    bail() { assert.fail('启动隧道不应模拟 Host/Origin 预检') },
   }
 }
 
@@ -56,15 +50,39 @@ test('缺少或无效密钥不启动，报错不回显值', () => {
   assert.throws(() => settings(host(), { ...config, secretKeyEnv: 'not an env' }, env), /secretKeyEnv/)
 })
 
-test('拒绝非回环监听、明文、公网地址不匹配和 Host 围栏拒绝', () => {
-  for (const local of ['https://192.0.2.1:3080', 'http://127.0.0.1:3080', 'https://[::]:80']) {
-    assert.throws(() => settings(host(origin, local), config, env), /回环 HTTPS/)
+test('回环 HTTP 无需对外网址或受信主机，自动端口兼容已有 HTTP 和 HTTPS 网址', () => {
+  const local = 'http://127.0.0.1:51597'
+  for (const [root, expected] of [[local, 51597], ['', 51597], ['http://proxy.example/base/', 80], [origin, 18443], ['https://proxy.example/', 443]]) {
+    const options = settings(host(root, local), { ...config, publicPort: '' }, env)
+    assert.equal(options.localHost, '127.0.0.1')
+    assert.equal(options.localPort, 51597)
+    assert.equal(options.publicPort, expected)
   }
-  for (const root of ['https://localhost', 'https://127.0.0.1', 'https://[::1]', 'https://0.0.0.0', 'https://[::]',
-    'https://host:0', 'http://host:3443', origin + '/base/', origin + '?x=1', origin + '#a', 'https://a@host']) {
-    assert.throws(() => settings(host(root), config, env), /xPen:/)
+  const v6 = settings(host('http://[::1]', 'http://[::1]'), config, env)
+  assert.equal(v6.localHost, '::1')
+  assert.equal(v6.localPort, 80)
+  assert.equal(v6.publicPort, 80)
+})
+
+test('指定端口优先，反代入口与本地监听端口互不影响', () => {
+  const ctx = host(origin, 'http://127.0.0.1:3080')
+  ctx.webApp.getAdvertisedUrl = () => assert.fail('指定端口后不应读取对外网址')
+  for (const publicPort of [1, '18080', 65535]) {
+    const options = settings(ctx, { ...config, publicPort }, env)
+    assert.equal(options.localPort, 3080)
+    assert.equal(options.publicPort, Number(publicPort))
   }
-  assert.throws(() => settings(host(origin, undefined, 'deny'), config, env), /trusted-host/)
+})
+
+test('拒绝非回环目标、无效映射端口及与控制端口冲突的自动端口', () => {
+  for (const local of ['https://192.0.2.1:3080', 'http://0.0.0.0:3080', 'https://[::]:80', 'ftp://127.0.0.1:3080', 'http://127.0.0.1:0']) {
+    assert.throws(() => settings(host(origin, local), config, env), /xPen:/)
+  }
+  for (const publicPort of [0, -1, 65536, 1.5, 7000, '07000', '0', '65536', '1.5', '1e3', ' 80', '80\n', null, false, [80]]) {
+    assert.throws(() => settings(host(), { ...config, publicPort }, env), /publicPort/)
+  }
+  assert.throws(() => settings(host('http://127.0.0.1:7000', 'http://127.0.0.1:7000'), config, env), /控制端口/)
+  assert.throws(() => settings(host('https://host:0'), config, env), /映射端口/)
 })
 
 test('包、资源、插件 ID 与默认关闭状态一致', () => {
@@ -75,10 +93,25 @@ test('包、资源、插件 ID 与默认关闭状态一致', () => {
   const example = read('profile.example.yml')
   assert.ok(example.includes('id: dsh-xpen') && example.includes('disabled: false'))
   assert.ok(example.includes('id: web-runtime') && example.includes('printUrl: false'))
-  assert.ok(example.includes('publicUrl:') && !example.includes('secretKey:'))
-  for (const lang of ['zh', 'en']) {
-    const { meta } = JSON.parse(read(manifest.exports['./locale/*.json'].replace('*', lang)))
-    assert.ok(meta.title.includes('xPen') && meta.description.includes('HTTPS'))
-  }
+  assert.ok(example.includes('publicPort: 18443') && !example.includes('publicUrl:') && !example.includes('secretKey:'))
   assert.ok(read(manifest.exports['./icon']).startsWith('<svg '))
+})
+
+test('设置和隧道各自导出独立语言目录，DSH 可按实际文件名逐个解析', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  for (const suffix of ['', '/tunnel']) {
+    const spec = manifest.name + suffix + '/locale/'
+    const directory = new URL('.', import.meta.resolve(spec + 'en.json'))
+    const names = readdirSync(directory).filter(name => name.endsWith('.json')).sort()
+    assert.deepEqual(names, ['en.json', 'zh.json'])
+    assert.ok(manifest.files.includes(manifest.exports['.' + suffix + '/locale/*.json'].slice(2)))
+    for (const name of names) {
+      const url = new URL(import.meta.resolve(spec + name))
+      assert.equal(url.href, new URL(name, directory).href)
+      const { meta } = JSON.parse(readFileSync(url, 'utf8'))
+      assert.ok(meta.title.includes('xPen') && meta.description)
+      assert.match(meta.description, suffix ? /反向代理|reverse proxy/ : /映射端口|mapped port/)
+      assert.equal(/tunnel|隧道/i.test(meta.title), suffix === '/tunnel')
+    }
+  }
 })

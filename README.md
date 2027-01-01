@@ -133,7 +133,7 @@ tunnels:
 
 ### DSH Web 远程连接
 
-[xPen 远程连接插件](plugins/dsh-xpen/README.md) 由 DSH Web 宿主启动内置 Go 客户端，无需另开通用客户端。插件从 DSH 读取本机 HTTPS 监听地址和对外网址，经客户端自管模式申请一条 TCP 映射，保留 DSH 原生登录、设备配对和 WebSocket。安装后默认不连接，参见 [Web 配置示例](plugins/dsh-xpen/profile.example.yml)。
+[xPen 远程连接插件](plugins/dsh-xpen/README.md) 由 DSH Web 宿主启动内置 Go 客户端，映射当前实例的回环 HTTP 或 HTTPS 监听端口，保留原生登录、设备配对和 WebSocket。支持远端反向代理提供 HTTPS；可指定固定映射端口，并在服务端限制该端口仅供反代访问。安装后默认不连接，参见 [Web 配置示例](plugins/dsh-xpen/profile.example.yml)。
 
 ### ACME 自动证书配置
 

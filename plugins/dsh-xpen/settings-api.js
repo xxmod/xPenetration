@@ -2,21 +2,37 @@ import { randomUUID } from 'node:crypto'
 import { validateConnection, validKey } from './bridge.js'
 
 const ns = 'dsh-xpen-settings'
-const fields = ['server', 'clientName', 'secretSource', 'secretKeyEnv']
+const fields = ['server', 'clientName', 'publicPort', 'secretSource', 'secretKeyEnv']
 const fail = error => ({ error })
 
-// Exact Connection Fetch routes are owner-only, behind DSH authentication and Host/Origin
-// checks. Require a same-origin JSON POST as well; never place input in URLs or diagnostics.
-export function preferencesRoute(settings, read, vault) {
+// DSH authenticates owners before dispatching exact routes. Desktop's main process
+// verifies dsh-app://app and removes Origin; a client marker alone is never authority.
+function trustedSource(headers, desktopOrigin) {
+  const host = headers.get('host')
+  const source = headers.get('origin')
+  const marker = headers.get('x-xpen-settings')
+  if (!host) return false
+  try {
+    if (source === null) {
+      if (marker !== 'desktop' || !desktopOrigin) return false
+      const listener = new URL(desktopOrigin())
+      return ['http:', 'https:'].includes(listener.protocol) && listener.hostname === '127.0.0.1' && listener.host === host
+    }
+    const origin = new URL(source)
+    return marker === '1' && origin.origin === source && origin.host === new URL(origin.protocol + '//' + host).host &&
+      (origin.protocol === 'https:' || (origin.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)))
+  } catch { return false }
+}
+
+export function preferencesRoute(settings, read, vault, { profile = process.env.DSH_PROFILE || '—', desktopOrigin, allowlist } = {}) {
   const instance = randomUUID()
-  const profile = process.env.DSH_PROFILE || '—'
   const revision = () => settings.describe({ redactSecrets: true }).find(row => row.ns === ns)?.revision
   let busy = false
 
   async function status() {
     const version = revision()
     if (!Number.isInteger(version)) return fail('unavailable')
-    const { server, clientName, secretSource, secretKeyEnv, credentialId } = read()
+    const { server, clientName, publicPort = '', secretSource, secretKeyEnv, credentialId } = read()
     let available = false
     let configured = false
     if (vault) {
@@ -32,16 +48,16 @@ export function preferencesRoute(settings, read, vault) {
     if (version !== revision()) return fail('conflict')
     return { profile, instance, revision: version, writable: settings.writable === true,
       available, configured, hasRecord: !!credentialId, fresh: !secretSource,
-      value: { server, clientName, secretKeyEnv, secretSource: secretSource || (available ? 'secure' : '') } }
+      value: { server, clientName, publicPort, secretKeyEnv, secretSource: secretSource || (available ? 'secure' : '') } }
   }
 
   async function save(body) {
     if (settings.writable !== true) return fail('readOnly')
     if (body.instance !== instance || !Number.isInteger(body.revision) || body.revision !== revision()) return fail('conflict')
     const current = read()
-    const { server, clientName, secretSource, secretKeyEnv, action } = body
+    const { server, clientName, publicPort = current.publicPort, secretSource, secretKeyEnv, action } = body
     if (!['env', 'secure'].includes(secretSource) || !['keep', 'replace', 'clear'].includes(action)) return fail('invalid')
-    const next = { server, clientName, secretSource, secretKeyEnv: secretSource === 'env' ? secretKeyEnv : current.secretKeyEnv }
+    const next = { server, clientName, publicPort, secretSource, secretKeyEnv: secretSource === 'env' ? secretKeyEnv : current.secretKeyEnv }
     try { validateConnection(next) } catch { return fail('invalid') }
     if (action === 'replace' ? !validKey(body.input) : Object.hasOwn(body, 'input')) return fail('invalidKey')
     if (action !== 'keep' && (secretSource !== 'secure' || !vault)) return fail('unsupported')
@@ -82,15 +98,24 @@ export function preferencesRoute(settings, read, vault) {
   }
 
   async function dispatch(req) {
-    if (!req.headers.get('origin') || !req.headers.get('host')) return fail('insecure')
-    const origin = new URL(req.headers.get('origin'))
-    if (origin.host !== new URL(origin.protocol + '//' + req.headers.get('host')).host || (origin.protocol !== 'https:' &&
-      !(origin.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)))) return fail('insecure')
-    if (req.headers.get('content-type') !== 'application/json' || req.headers.get('x-xpen-settings') !== '1') return fail('invalid')
+    if (!trustedSource(req.headers, desktopOrigin)) return fail('insecure')
+    if (req.headers.get('content-type') !== 'application/json') return fail('invalid')
     const text = await req.text()
     if (text.length > 32768) return fail('invalid')
     const body = JSON.parse(text)
     if (body.op === 'status') return status()
+    if (body.op === 'hosts' || body.op === 'applyHosts') {
+      // Only the Desktop window or an authenticated loopback Web owner may
+      // change source policy. A remote HTTPS owner can still edit tunnel settings.
+      const source = req.headers.get('origin')
+      if (source !== null && !['localhost', '127.0.0.1', '[::1]'].includes(new URL(source).hostname)) return fail('hostsLocal')
+      if (!allowlist) return fail('hostsUnavailable')
+      if (body.op === 'hosts') return { ...allowlist.status(), instance }
+      if (!settings.writable) return fail('readOnly')
+      if (busy || body.instance !== instance) return fail('hostsConflict')
+      busy = true
+      try { return { ...await allowlist.apply(body), instance } } finally { busy = false }
+    }
     if (body.op !== 'save') return fail('invalid')
     if (busy) return fail('conflict')
     busy = true

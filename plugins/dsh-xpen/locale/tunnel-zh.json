@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "xPen Web 隧道",
-    "description": "默认关闭。只在已配置回环 HTTPS、对外网址和受信主机的 DSH Web 上启用。启动时读取连接参数，手动补丁优先。"
-  }
-}

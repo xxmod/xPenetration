@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
-import { get } from 'node:https'
+import { get as httpGet } from 'node:http'
+import { get as httpsGet } from 'node:https'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -25,28 +26,28 @@ const hostname = 'dsh.example.test'
 const authority = `${hostname}:${port}`
 const origin = `https://${authority}`
 const tls = { keyFile: join(dir, 'key.pem'), certFile: join(dir, 'cert.pem') }
-const transport = { host: '127.0.0.1', port, servername: hostname, ca: readFileSync(join(dir, 'root.pem')) }
-const ctx = new Context()
-const records = new Map()
+const transport = { host: '127.0.0.1', port }
+const secureTransport = { ...transport, servername: hostname, ca: readFileSync(join(dir, 'root.pem')) }
 
-function request(path, headers = {}) {
+function request(path, headers = {}, secure = true) {
   return new Promise((resolve, reject) => {
-    const req = get({ ...transport, path, agent: false, headers: { host: authority, origin, ...headers } }, res => {
+    const get = secure ? httpsGet : httpGet
+    const req = get({ ...(secure ? secureTransport : transport), path, agent: false, headers: { host: authority, origin, ...headers } }, res => {
       let body = ''
       res.setEncoding('utf8')
       res.on('data', data => { body += data })
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }))
       res.on('error', reject)
     })
-    req.setTimeout(5000, () => req.destroy(new Error('HTTPS timeout')))
+    req.setTimeout(5000, () => req.destroy(new Error('DSH request timeout')))
     req.on('error', reject)
   })
 }
 
-async function waitForMapping(open) {
+async function waitForMapping(open, probe = () => request('/')) {
   for (let i = 0; i < 100; i++) {
     try {
-      const res = await request('/')
+      const res = await probe()
       if (open) return res
     } catch (e) {
       if (e.code !== 'ECONNREFUSED' && e.code !== 'ECONNRESET') throw e
@@ -57,7 +58,8 @@ async function waitForMapping(open) {
   throw new Error(open ? 'mapping was not established' : 'mapping was not released')
 }
 
-async function exercise() {
+async function exercise(ctx, secure) {
+  const records = new Map()
   ctx.provide('credentials', {
     async readRecord(key) { return records.get(String(key)) },
     async modifyRecord(key, change) {
@@ -67,13 +69,31 @@ async function exercise() {
       return records.get(id)
     },
   })
-  await ctx.plugin(requireHost('@deepseek-ai/dsh-host-webserver').default, { host: '127.0.0.1', port: 0, tls })
-  await ctx.plugin(requireHost('@deepseek-ai/dsh-client-connection'), { trustedHosts: [authority] })
+  await ctx.plugin(requireHost('@deepseek-ai/dsh-host-webserver').default, { host: '127.0.0.1', port: 0, ...(secure && { tls }) })
+  await ctx.plugin(requireHost('@deepseek-ai/dsh-client-connection'), secure ? { trustedHosts: [authority] } : {})
   await ctx.plugin(requireHost('@deepseek-ai/dsh-web-app'), {
-    publicUrl: origin, openBrowser: false, printUrl: false, surfaceContext: false,
+    ...(secure && { publicUrl: origin }), openBrowser: false, printUrl: false, surfaceContext: false,
   })
   await ctx.plugin(requireHost('@deepseek-ai/dsh-host-authentication-token'), {})
   await ctx.plugin(requireHost('@deepseek-ai/dsh-client-remote-connection').default, {})
+  const config = { ...example.config, server, publicPort: port }
+  if (!secure) {
+    const local = new URL(ctx.webServer.getOrigin())
+    assert.equal(local.protocol, 'http:')
+    assert.equal(new URL(ctx.webApp.getAdvertisedUrl()).origin, local.origin)
+    const probe = (headers = {}) => request('/', { host: local.host, origin: local.origin, ...headers }, false)
+    const fiber = ctx.plugin(plugin, config)
+    await fiber
+    assert.equal((await waitForMapping(true, probe)).status, 401)
+    assert.equal((await probe({ origin })).status, 403)
+    assert.equal((await probe({ host: authority, origin })).status, 403)
+    await fiber.dispose()
+    await waitForMapping(false, probe)
+    console.log('DSH: HTTP loopback without TLS, publicUrl or trustedHosts; 401, foreign Origin/Host 403, port released')
+    return
+  }
+  // Existing installations derive the port from the advertised HTTPS URL.
+  delete config.publicPort
   const ws = new WebSocketServer({ noServer: true })
   ctx.webServer.registerUpgrade({
     path: '/test-echo', auth: 'required',
@@ -81,7 +101,7 @@ async function exercise() {
       ws.handleUpgrade(req, socket, head, client => client.on('message', data => client.send(data)))
     },
   })
-  const fiber = ctx.plugin(plugin, { ...example.config, server })
+  const fiber = ctx.plugin(plugin, config)
   await fiber
   const login = await waitForMapping(true)
   assert.equal(login.status, 401)
@@ -106,7 +126,7 @@ async function exercise() {
   console.log('DSH: HTTPS login 303, Secure cookie and authenticated Web shell 200')
 
   const socket = new WebSocket(`wss://127.0.0.1:${port}/test-echo`, {
-    ca: transport.ca, servername: hostname, origin, headers: { host: authority, cookie }, handshakeTimeout: 5000,
+    ca: secureTransport.ca, servername: hostname, origin, headers: { host: authority, cookie }, handshakeTimeout: 5000,
   })
   try {
     await once(socket, 'open')
@@ -125,8 +145,7 @@ async function exercise() {
   console.log('DSH: authenticated WSS echo 96 KiB, plugin disposal released port')
 }
 
-try {
-  await exercise()
-} finally {
-  await ctx.fiber.dispose()
+for (const secure of [false, true]) {
+  const ctx = new Context()
+  try { await exercise(ctx, secure) } finally { await ctx.fiber.dispose() }
 }

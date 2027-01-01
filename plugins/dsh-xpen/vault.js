@@ -55,13 +55,14 @@ function dpapi(operation, scope, input) {
 // The host derives the namespace; no path, account or target profile is accepted from the UI.
 // A copied config's random slot is useless outside this machine/user/profile. The same scope
 // is additional DPAPI entropy, so copying the encrypted file to another profile won't work.
-export function createVault() {
-  const { DSH_PROFILE, DSH_PROFILE_DIR, LOCALAPPDATA, SystemRoot } = process.env
-  if (process.platform !== 'win32' || !DSH_PROFILE || ![DSH_PROFILE_DIR, LOCALAPPDATA, SystemRoot]
+export function createVault(profile) {
+  const { LOCALAPPDATA, SystemRoot } = process.env
+  const { name, dir: directory } = profile ?? { name: process.env.DSH_PROFILE, dir: process.env.DSH_PROFILE_DIR }
+  if (process.platform !== 'win32' || !name || ![directory, LOCALAPPDATA, SystemRoot]
     .every(dir => dir && isAbsolute(dir) && /^[a-z]:\\/i.test(dir))) return null
   try {
     const scope = createHash('sha256').update(JSON.stringify(['dsh-xpen/1', hostname().toLowerCase(),
-      DSH_PROFILE, realpathSync.native(DSH_PROFILE_DIR).toLowerCase()])).digest()
+      name, realpathSync.native(directory).toLowerCase()])).digest()
     const dir = join(LOCALAPPDATA, 'dsh-xpen', 'vault-v1', scope.toString('hex'))
     const file = id => {
       if (typeof id !== 'string' || !id || !slotPattern.test(id)) throw unavailable()

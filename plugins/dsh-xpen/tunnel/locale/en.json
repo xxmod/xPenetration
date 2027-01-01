@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "xPen Web tunnel",
+    "description": "Off by default. Supports loopback HTTP or HTTPS. A remote reverse proxy can handle HTTPS. Reads settings on start; a manual patch takes precedence."
+  }
+}

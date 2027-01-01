@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "xPen remote connection",
-    "description": "Configure the client key on the target Web host using Windows secure storage or an environment variable. Saving does not connect. Enable the tunnel separately with HTTPS."
+    "description": "Set the mapped port and client key, then enable the tunnel separately. Manage external hosts for this DSH profile locally. Remove unneeded grants before disabling or uninstalling."
   }
 }

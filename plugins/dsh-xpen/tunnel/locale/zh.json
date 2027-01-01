@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "xPen Web 隧道",
+    "description": "默认关闭。支持本机回环 HTTP 或 HTTPS，可由远端反向代理提供 HTTPS。启动时读取连接参数，手动补丁优先。"
+  }
+}
