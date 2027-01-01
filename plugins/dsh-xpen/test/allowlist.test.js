@@ -54,6 +54,57 @@ test('白名单拒绝网址、通配、JS、控制字符、歧义地址和无效
   assert.equal(edits, 0)
 })
 
+test('白名单接受 32 个主机和最长域名；超限更新保留原有授权', async () => {
+  const { manager, save } = setup(startup, 'web')
+  const domain = [63, 63, 63, 61].map(n => 'a'.repeat(n)).join('.')
+  const hosts = Array.from({ length: 31 }, (_, i) => `web-${i}.example`)
+  const saved = await save([...hosts, `${domain}:65535`])
+  assert.deepEqual(saved.hosts, [...hosts, `${domain}:65535`])
+  assert.equal((await save([...saved.hosts, 'extra.example'])).error, 'hostsInvalid')
+  assert.equal((await save([...hosts, domain + 'a'])).error, 'hostsInvalid')
+  assert.deepEqual(manager.status(), saved)
+})
+
+test('在编辑事务内核对最新白名单，同时保留其他连接选项的并发修改', async () => {
+  const { row, editor, manager, save } = setup(startup)
+  const edit = editor.edit
+  editor.edit = (entry, change) => {
+    entry.options.config.maxRequestBodyBytes = 654321
+    return edit(entry, change)
+  }
+  const added = await save(['web.example'])
+  assert.deepEqual(added.hosts, ['web.example'])
+  assert.equal(row.options.config.maxRequestBodyBytes, 654321)
+  editor.edit = (entry, change) => {
+    entry.options.config.trustedHosts = ['admin.example']
+    return edit(entry, change)
+  }
+  const revoked = await manager.apply({ enabled: false, hosts: [], version: added.version })
+  assert.deepEqual(revoked, { error: 'hostsConflict' })
+  assert.deepEqual(row.options.config.trustedHosts, ['admin.example'])
+})
+
+test('连接行缺失或不唯一时不写入，编辑完成但读回不一致时不报告成功', async () => {
+  const { row, editor, manager, save } = setup(startup)
+  const before = manager.status()
+  let edits = 0
+  editor.edit = (entry, change) => {
+    edits++
+    change(structuredClone(entry.options.config)) // 模拟宿主接受更新，但启动覆盖项仍生效。
+  }
+  const other = { options: { ...row.options, name: 'other' } }
+  for (const entries of [[], [other], [row, structuredClone(row)]]) {
+    editor.entries = () => entries
+    assert.deepEqual(manager.status(), { error: 'hostsUnavailable' })
+    assert.deepEqual(await save(['web.example'], before), { error: 'hostsUnavailable' })
+  }
+  assert.equal(edits, 0)
+  editor.entries = () => [other, row]
+  assert.deepEqual(await save(['web.example'], before), { error: 'hostsUncertain' })
+  assert.equal(edits, 1)
+  assert.deepEqual(manager.status(), before)
+})
+
 test('遇到自定义规则、并发修改、编辑失败或缺少配置编辑器时拒绝覆盖', async () => {
   const custom = { __jsExpr: 'ctx.custom.hosts' }
   const { row, editor, manager, save } = setup(custom)

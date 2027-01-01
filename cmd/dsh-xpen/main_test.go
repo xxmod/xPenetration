@@ -26,11 +26,14 @@ func TestReadConfig(t *testing.T) {
 		{"valid", nil},
 		{"empty key", func(s *settings) { s.SecretKey = "  " }},
 		{"empty name", func(s *settings) { s.ClientName = "" }},
+		{"name over 255 bytes", func(s *settings) { s.ClientName = strings.Repeat("名", 86) }},
 		{"LAN target", func(s *settings) { s.LocalHost = "192.0.2.10" }},
 		{"no local port", func(s *settings) { s.LocalPort = 0 }},
+		{"invalid local port", func(s *settings) { s.LocalPort = 65536 }},
 		{"invalid public port", func(s *settings) { s.PublicPort = 65536 }},
 		{"control port collision", func(s *settings) { s.PublicPort = 7000 }},
 		{"bad server", func(s *settings) { s.Server = "example.com:0" }},
+		{"control port overflow", func(s *settings) { s.Server = "example.com:65536" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := base
@@ -48,6 +51,30 @@ func TestReadConfig(t *testing.T) {
 			if err != nil || len(cfg.Tunnels) != 1 || cfg.Client.ServerAddr != "[::1]" || !cfg.Client.AutoReconnect ||
 				cfg.Tunnels[0].Protocol != "tcp" || cfg.Tunnels[0].TargetIP != "::1" || cfg.Tunnels[0].ServerPort != s.PublicPort {
 				t.Fatal("unexpected DSH mapping")
+			}
+		})
+	}
+}
+
+func TestRunRejectsInvalidConfigFrame(t *testing.T) {
+	s := settings{Server: "127.0.0.1:7000", ClientName: "office", SecretKey: rand.Text(), LocalHost: "127.0.0.1", LocalPort: 3080, PublicPort: 18443}
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := string(data)
+	for _, tc := range []struct{ name, input string }{
+		{"missing newline", line},
+		{"truncated JSON", line[:len(line)-1] + "\n"},
+		{"multiple values", line + line + "\n"},
+		// Whitespace keeps the JSON valid, so only the frame limit rejects it.
+		{"oversized frame", line + strings.Repeat(" ", 64<<10) + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output strings.Builder
+			err := run(strings.NewReader(tc.input), &output)
+			if err == nil || strings.Contains(err.Error(), s.SecretKey) || output.Len() != 0 {
+				t.Fatal("invalid frames must fail without disclosing the key or emitting client status")
 			}
 		})
 	}

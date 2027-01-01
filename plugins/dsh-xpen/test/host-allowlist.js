@@ -89,16 +89,27 @@ async function exercise(profile) {
       new Request(local + '/api/xpen/preferences', { method: 'POST', body: JSON.stringify(body), headers: {
         host: new URL(local).host, origin: local, 'content-type': 'application/json', 'x-xpen-settings': '1',
       } }), peer)
-    const update = async hosts => {
-      const response = await post({ op: 'hosts' })
+    const owner = async body => {
+      const response = await post(body)
       assert.equal(response.status, 200, 'owner settings route must survive a Connection reload')
-      const state = await response.json()
+      return response.json()
+    }
+    const update = async hosts => {
+      const state = await owner({ op: 'hosts' })
       assert.ok(!state.error, state.error)
       const request = { ...state, op: 'applyHosts', enabled: !!hosts.length, hosts }
       assert.equal((await post(request, { principal: { kind: 'guest' } })).status, 403)
-      const result = await (await post(request)).json()
+      const result = await owner(request)
       assert.ok(!result.error, result.error)
       assert.deepEqual(result.hosts, hosts)
+      const fresh = await owner({ op: 'hosts' })
+      assert.deepEqual(fresh.hosts, hosts)
+      assert.equal(fresh.version, result.version)
+      assert.notEqual(fresh.instance, state.instance, 'Connection must re-register the settings route')
+      // Even with the current version, the old form must not modify the new route.
+      const stale = { ...request, version: fresh.version, enabled: true, hosts: ['stale.example.test'] }
+      assert.equal((await owner(stale)).error, 'hostsConflict')
+      assert.deepEqual(await owner({ op: 'hosts' }), fresh)
     }
     assert.deepEqual(await probe(hostname), [403, false])
     assert.deepEqual(await probe('existing.example.test'), [401, true])
@@ -109,11 +120,15 @@ async function exercise(profile) {
     assert.deepEqual(await probe('port.example.test:8888'), [403, false])
     assert.deepEqual(await probe('other.example.test'), [403, false])
     assert.deepEqual(await probe(hostname, 'https://other.example.test'), [403, false])
+    await update([hostname])
+    await pairing(hostname)
+    assert.deepEqual(await probe('port.example.test:8443'), [403, false])
+    assert.deepEqual(await probe('existing.example.test'), [401, true])
     await update([])
     assert.deepEqual(options.config, original)
     assert.deepEqual(await probe(hostname), [403, false])
     await pairing('existing.example.test')
-    console.log(profile + ': 403 -> 401 pairing -> 403; port, foreign origin, guest denial and CLI hosts OK')
+    console.log(profile + ': 403 -> 401 pairing -> 403; partial revoke, stale form, port, origin, guest and CLI hosts OK')
   } finally { await ctx.fiber.dispose() }
 }
 

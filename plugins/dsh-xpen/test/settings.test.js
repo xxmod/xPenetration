@@ -126,6 +126,82 @@ test('保存失败回收新记录，不删除原密钥，不回传异常信息',
   assert.ok(records.size === 1 && records.has(oldId) && config.credentialId === oldId)
 })
 
+test('配置指向丢失的记录时不误报已配置，可通过重新输入恢复', async () => {
+  const missing = randomUUID()
+  const { send, save, records, config } = setup({ secretSource: 'env', credentialId: missing })
+  const state = await send()
+  assert.ok(state.available && state.hasRecord && !state.configured)
+  assert.ok(!JSON.stringify(state).includes(missing))
+  assert.deepEqual(await save(state, { secretSource: 'secure' }), { error: 'needKey' })
+  assert.equal(config.secretSource, 'env')
+  const input = key()
+  const restored = await save(state, { secretSource: 'secure', action: 'replace', input })
+  assert.ok(restored.configured && restored.hasRecord && !restored.cleanupFailed)
+  assert.notEqual(config.credentialId, missing)
+  assert.ok(records.size === 1 && records.get(config.credentialId) === input)
+})
+
+test('暂存失败时不修改连接参数，替换成功但旧记录清理失败时明确提示', async () => {
+  const { send, save, store, records, config } = setup()
+  assert.ok((await save(await send(), { action: 'replace', input: key() })).configured)
+  const first = await send()
+  const original = config.credentialId
+  const stage = store.stage
+  const replacement = { action: 'replace', input: key(), publicPort: '18443' }
+  store.stage = async input => { throw Error(input) }
+  assert.deepEqual(await save(first, replacement), { error: 'storageFailed' })
+  assert.deepEqual(await send(), first)
+  assert.ok(records.size === 1 && records.has(original))
+
+  store.stage = stage
+  store.remove = async () => { throw Error('private diagnostic') }
+  const second = await save(first, replacement)
+  assert.ok(second.configured && second.cleanupFailed)
+  assert.equal(second.value.publicPort, '18443')
+  assert.ok(records.has(original) && records.get(config.credentialId) === replacement.input)
+  assert.ok(!JSON.stringify(second).includes('private diagnostic'))
+})
+
+test('宿主未回显新记录时返回未确认，不清理仍在使用的旧记录', async () => {
+  const { send, save, api, config, records } = setup()
+  assert.ok((await save(await send(), { action: 'replace', input: key() })).configured)
+  const first = await send()
+  const original = config.credentialId
+  api.mutate = async () => {} // 例如上层覆盖导致生效配置仍指向旧记录。
+  assert.deepEqual(await save(first, { action: 'replace', input: key() }), { error: 'uncertain' })
+  assert.equal(config.credentialId, original)
+  assert.ok(records.has(original))
+  assert.deepEqual(await send(), first)
+})
+
+test('白名单应用与连接保存共用写锁；失败后可以重试', async () => {
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let calls = 0
+  const allowlist = {
+    async apply() {
+      if (++calls > 1) throw Error('concurrent edit')
+      entered.resolve()
+      await release.promise
+      throw Error('editor failed')
+    },
+  }
+  const { send, save, config } = setup({ secretSource: 'env' }, true, { allowlist })
+  const state = await send()
+  const grant = { op: 'applyHosts', instance: state.instance, enabled: true, hosts: ['web.example'] }
+  const applying = send(grant)
+  await Promise.race([entered.promise, applying])
+  try {
+    assert.equal(calls, 1)
+    assert.deepEqual(await save(state, { publicPort: '18443' }), { error: 'conflict' })
+    assert.deepEqual(await send(grant), { error: 'hostsConflict' })
+    assert.equal(calls, 1)
+    assert.equal(config.publicPort, undefined)
+  } finally { release.resolve() }
+  assert.deepEqual(await applying, { error: 'failed' })
+  assert.equal((await save(state, { publicPort: '18443' })).value.publicPort, '18443')
+})
+
 test('不支持时明确选择来源，环境变量与安全存储互不兜底', async () => {
   const { save, send } = setup({ secretSource: '' }, false)
   const blank = await send()
