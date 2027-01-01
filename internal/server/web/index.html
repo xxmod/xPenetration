@@ -296,8 +296,23 @@
                             </div>
                         </div>
 
-                        <h6 class="border-bottom pb-2 mb-3">隧道列表</h6>
-                        <div class="table-responsive">
+                        <div class="row mb-3">
+                            <div class="col-md-6">
+                                <label class="form-label">隧道配置方式</label>
+                                <select class="form-select" v-model="client.tunnel_mode">
+                                    <option value="server">服务端分配</option>
+                                    <option value="client" :disabled="!!client.tunnels?.length">客户端自管</option>
+                                </select>
+                                <div class="form-text" v-if="client.tunnels?.length">切换到客户端自管前，请先移除下方静态隧道。</div>
+                            </div>
+                            <div class="col-md-6" v-if="client.tunnel_mode === 'client'">
+                                <label class="form-label">允许的服务端端口</label>
+                                <input class="form-control" v-model.trim="client.allowed_ports" placeholder="18080 或 18000-18999">
+                                <div class="form-text">填写一个端口或连续范围。映射由客户端提交，断线释放。</div>
+                            </div>
+                        </div>
+                        <h6 v-if="client.tunnel_mode !== 'client'" class="border-bottom pb-2 mb-3">隧道列表</h6>
+                        <div class="table-responsive" v-if="client.tunnel_mode !== 'client'">
                             <table class="table table-sm table-bordered text-nowrap">
                                 <thead class="table-light">
                                     <tr>
@@ -885,6 +900,9 @@
                         const res = await axios.get('/api/config');
                         this.config = res.data;
                         if (!this.config.clients) this.config.clients = [];
+                        for (const client of this.config.clients) {
+                            client.tunnel_mode ||= 'server';
+                        }
                         // 加载 web_auth 配置
                         if (this.config.server.web_auth) {
                             this.webAuthUsername = this.config.server.web_auth.username || '';
@@ -925,7 +943,11 @@
                         } else {
                             this.config.server.web_auth = null;
                         }
-                        await axios.post('/api/config', this.config);
+                        const clients = this.config.clients.map(client => ({
+                            ...client,
+                            allowed_ports: client.tunnel_mode === 'client' ? client.allowed_ports : ''
+                        }));
+                        await axios.post('/api/config', { ...this.config, clients });
                         alert('配置已保存，服务正在重启...');
                         setTimeout(() => {
                             window.location.reload();
@@ -945,6 +967,7 @@
                 addClient() {
                     this.config.clients.push({
                         name: 'new-client',
+                        tunnel_mode: 'server',
                         secret_key: '',
                         tunnels: []
                     });

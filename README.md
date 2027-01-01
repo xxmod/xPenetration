@@ -1,6 +1,6 @@
 # xPenetration
 
-> Go 编写的内网穿透/端口转发工具：服务端统一分配隧道，客户端按配置连接并转发；支持密钥鉴权与 Web 管理界面。
+> Go 编写的内网穿透/端口转发工具：支持服务端分配隧道，也可授权指定客户端自行配置映射；支持密钥鉴权与 Web 管理界面。
 
 ---
 
@@ -14,7 +14,7 @@
   - DNS-01 挑战（支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod，无需开放 80 端口，支持通配符证书）
   - EAB 支持（用于 ZeroSSL、Google Trust Services 等需要外部账户绑定的 CA）
 - 局域网设备穿透（可穿透同一局域网内其他设备的端口，不仅限于本机）
-- 隧道配置由服务端统一指定，客户端仅作为节点连接
+- 按客户端选择服务端分配或客户端自管，服务端可限定单个端口或连续范围
 - 支持使用TCP封装UDP传输UDP数据包（作为备用选项）
 - Web 管理界面（查看/调整服务端配置，支持 Basic Auth 认证保护、HTTPS）
 - 可通过网页状态码判断服务健康状态
@@ -42,14 +42,14 @@ Windows：运行 `build.bat`，产物在 `bin/`。
 
 > 于有公网IP的服务器启动
 
-实例配置文件是[server.example.yaml](https://github.com/xxmod/xPenetration/blob/main/configs/server.example.yaml)，复制到本地后修改为 `client.yaml` 放于根目录下
+将 [服务端示例配置](configs/server.example.yaml) 复制到启动目录，命名为 `server.yaml`。启动前请修改示例密钥，配置管理界面认证，并限制管理端口的访问来源。
 
 ```bash
 # 使用示例配置启动
 bin/xpen-server -c server.yaml
 ```
 
-Web 管理界面默认地址：`http://0.0.0.0:7500`可以公网ip连接管理。
+Web 管理界面默认监听 `0.0.0.0:7500`。请从受信任的网络访问 `http://<服务器地址>:7500`，不要将未受保护的管理界面直接暴露到公网。
 
 说明：如果未找到配置文件，服务端会以默认端口启动 Web 界面用于配置，此时会根据web生成配置文件。
 
@@ -57,7 +57,7 @@ Web 管理界面默认地址：`http://0.0.0.0:7500`可以公网ip连接管理�
 
 > 于无公网ip的客户端启动
 
-配置文件在[client.example.yaml](https://github.com/xxmod/xPenetration/blob/main/configs/client.example.yaml)找到，复制到本地后修改为 `client.yaml` 放于根目录下会自动识别
+将 [客户端示例配置](configs/client.example.yaml) 复制到启动目录，命名为 `client.yaml`，并按服务端配置填写地址、客户端名称和密钥。
 
 ```bash
 # 使用示例配置启动
@@ -102,6 +102,34 @@ bin/xpen-client -s <server_addr> -p <server_port> -k <secret_key> -n <client_nam
 - `client.server_addr` / `client.server_port`
 - `client.client_name`：必须与服务端 `clients[].name` 匹配
 - `client.secret_key`：需与服务端全局密钥或该客户端独立密钥一致
+
+### 客户端自管映射
+
+默认仍由服务端分配。要让某个客户端自管，请升级两端，在 Web 面板的「客户端配置」切换模式，或将服务端 `clients` 中对应条目改成下面的形式。保留原有鉴权配置，建议为不同客户端使用独立密钥。该条目不能同时设置静态隧道。
+
+```yaml
+clients:
+  - name: office-pc
+    tunnel_mode: client
+    allowed_ports: "18000-18999"  # 含两端；只授权一个端口时写 "18080"
+```
+
+客户端保留原有 `client` 连接设置，确认 `client.client_name` 是 `office-pc`，再添加与 `client` **同级**的 `tunnels`：
+
+```yaml
+tunnels:
+  - name: office-web
+    protocol: tcp
+    target_ip: 127.0.0.1
+    client_port: 8080
+    server_port: 18080
+```
+
+重启客户端后，访问服务端的 `18080` 会转发到客户端的 `127.0.0.1:8080`。`client.server_port` 仍是控制端口。`target_ip` 默认 `127.0.0.1`，也可以填客户端能访问的局域网 IP。`protocol` 默认 `tcp`；使用 `udp` 时可指定 `udp_mode: native` 或 `udp_mode: tcp`。客户端不能申请使用服务端 Web 证书。
+
+- 每次连接在认证后的加密控制流上申请 1–128 条映射。名称全局唯一，限字母、数字、点、下划线和短横线，最多 255 字节。TCP 和 UDP 可共用端口号。
+- 超出授权、占用控制/管理/UDP 传输端口、名称冲突或任意绑定失败，整批拒绝，不回退到另一种模式。授权范围不是预占端口。请另外检查服务器防火墙和目标服务的访问控制。
+- 同名自管客户端不能同时在线。会话结束释放自管端口，下次连接重新申请，映射不写回服务端配置。切回服务端分配时删除 `allowed_ports` 和客户端顶层 `tunnels`，并恢复服务端静态隧道。
 
 ### ACME 自动证书配置
 

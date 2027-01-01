@@ -1,0 +1,3 @@
+# Keep Go module metadata identical to go mod tidy output on Windows.
+/go.mod text eol=lf
+/go.sum text eol=lf

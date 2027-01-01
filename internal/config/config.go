@@ -76,9 +76,11 @@ type ACMESettings struct {
 
 // ClientSettings 客户端配置（服务端侧）
 type ClientSettings struct {
-	Name      string            `yaml:"name" json:"name"`             // 客户端名称
-	SecretKey string            `yaml:"secret_key" json:"secret_key"` // 客户端专属密钥（可选，为空则使用全局密钥）
-	Tunnels   []protocol.Tunnel `yaml:"tunnels" json:"tunnels"`       // 分配给该客户端的隧道
+	Name         string            `yaml:"name" json:"name"`             // 客户端名称
+	SecretKey    string            `yaml:"secret_key" json:"secret_key"` // 客户端专属密钥（可选，为空则使用全局密钥）
+	TunnelMode   string            `yaml:"tunnel_mode,omitempty" json:"tunnel_mode,omitempty"`
+	AllowedPorts string            `yaml:"allowed_ports,omitempty" json:"allowed_ports,omitempty"`
+	Tunnels      []protocol.Tunnel `yaml:"tunnels" json:"tunnels"` // 分配给该客户端的隧道
 }
 
 // LogSettings 日志设置
@@ -89,8 +91,9 @@ type LogSettings struct {
 
 // ClientConfig 客户端配置
 type ClientConnConfig struct {
-	Client ClientConnSettings `yaml:"client" json:"client"`
-	Log    LogSettings        `yaml:"log" json:"log"`
+	Client  ClientConnSettings `yaml:"client" json:"client"`
+	Tunnels []protocol.Tunnel  `yaml:"tunnels,omitempty" json:"tunnels,omitempty"`
+	Log     LogSettings        `yaml:"log" json:"log"`
 }
 
 // ClientConnSettings 客户端连接设置
@@ -168,6 +171,11 @@ func LoadClientConfig(path string) (*ClientConnConfig, error) {
 	if err := yaml.Unmarshal(data, &config); err != nil {
 		return nil, err
 	}
+	if config.Tunnels != nil {
+		if err := PrepareClientTunnels(config.Tunnels); err != nil {
+			return nil, err
+		}
+	}
 
 	// 设置默认值
 	if config.Client.ServerPort == 0 {
@@ -228,6 +236,9 @@ func ValidateServerConfig(cfg *ServerConfig) []string {
 	clientNames := map[string]int{}
 	for idx, client := range cfg.Clients {
 		name := client.Name
+		if err := client.ValidatePolicy(cfg.Server); err != nil {
+			errors = append(errors, fmt.Sprintf("客户端 %q: %v", name, err))
+		}
 		if name == "" {
 			errors = append(errors, fmt.Sprintf("第 %d 个客户端名称为空", idx+1))
 			continue
@@ -297,32 +308,21 @@ func ValidateServerConfig(cfg *ServerConfig) []string {
 	return errors
 }
 
-// CheckPortsAvailability 检查新配置中的端口是否被系统其他程序占用
-// currentCfg 为当前正在运行的配置，其中已占用的端口属于本服务，无需检查
-// 返回被占用端口的描述列表（空表示全部可用）
-func CheckPortsAvailability(newCfg *ServerConfig, currentCfg *ServerConfig) []string {
-	var conflicts []string
+// PortBinding 区分同一个端口号上的 TCP 和 UDP 监听器。
+type PortBinding struct {
+	Protocol string
+	Port     int
+}
 
-	// 收集当前服务已占用的端口（这些端口在重启时会被释放，无需检查）
-	ownedPorts := make(map[int]bool)
-	if currentCfg != nil {
-		ownedPorts[currentCfg.Server.ControlPort] = true
-		ownedPorts[currentCfg.Server.UDPPort] = true
-		ownedPorts[currentCfg.Server.WebPort] = true
-		for _, client := range currentCfg.Clients {
-			for _, tunnel := range client.Tunnels {
-				if tunnel.ServerPort > 0 {
-					ownedPorts[tunnel.ServerPort] = true
-				}
-			}
-		}
-	}
+// CheckPortsAvailability 只跳过服务重载时会释放的实际监听器。
+func CheckPortsAvailability(newCfg *ServerConfig, owned map[PortBinding]bool) []string {
+	var conflicts []string
 
 	// 收集新配置中需要检查的端口
 	type portInfo struct {
 		Port     int
 		Name     string
-		Protocol string // "tcp", "udp", "both"
+		Protocol string // "tcp", "udp"
 	}
 	var portsToCheck []portInfo
 
@@ -351,21 +351,16 @@ func CheckPortsAvailability(newCfg *ServerConfig, currentCfg *ServerConfig) []st
 		}
 	}
 
-	// 去重：同一端口只检查一次
-	checked := make(map[int]bool)
+	checked := make(map[PortBinding]bool)
 	for _, p := range portsToCheck {
-		if checked[p.Port] {
+		binding := PortBinding{p.Protocol, p.Port}
+		if checked[binding] || owned[binding] {
 			continue
 		}
-		checked[p.Port] = true
-
-		// 跳过当前服务自身占用的端口
-		if ownedPorts[p.Port] {
-			continue
-		}
+		checked[binding] = true
 
 		// 尝试绑定端口，检测是否被其他程序占用
-		addr := fmt.Sprintf(":%d", p.Port)
+		addr := net.JoinHostPort(newCfg.Server.ListenAddr, strconv.Itoa(p.Port))
 		if p.Protocol == "udp" {
 			if conflict := checkUDPPort(addr); conflict != "" {
 				conflicts = append(conflicts, fmt.Sprintf("%s (UDP端口 %d) %s", p.Name, p.Port, conflict))

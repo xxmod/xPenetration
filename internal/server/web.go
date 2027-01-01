@@ -187,6 +187,27 @@ func (ws *WebServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ws.writeJSON(w, map[string]string{"status": "ok"})
 }
 
+// 重载会释放静态和自管监听器。锁内只取快照，端口探测在锁外做。
+func (s *Server) boundPorts() map[config.PortBinding]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	owned := make(map[config.PortBinding]bool)
+	owned[config.PortBinding{Protocol: "tcp", Port: s.config.Server.WebPort}] = true
+	if s.running && s.controlListener != nil {
+		owned[config.PortBinding{Protocol: "tcp", Port: s.config.Server.ControlPort}] = true
+	}
+	if s.nativeUDPConn != nil {
+		owned[config.PortBinding{Protocol: "udp", Port: s.config.Server.UDPPort}] = true
+	}
+	for port := range s.tunnelListeners {
+		owned[config.PortBinding{Protocol: "tcp", Port: port}] = true
+	}
+	for port := range s.udpListeners {
+		owned[config.PortBinding{Protocol: "udp", Port: port}] = true
+	}
+	return owned
+}
+
 // handleConfig 处理配置请求
 func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	ws.mu.Lock()
@@ -221,8 +242,7 @@ func (ws *WebServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// 检查端口是否被系统其他程序占用
-		currentCfg := ws.server.GetConfig()
-		if portConflicts := config.CheckPortsAvailability(&newConfig, currentCfg); len(portConflicts) > 0 {
+		if portConflicts := config.CheckPortsAvailability(&newConfig, ws.server.boundPorts()); len(portConflicts) > 0 {
 			log.Printf("[WebServer] Port availability check failed: %v", portConflicts)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusConflict)

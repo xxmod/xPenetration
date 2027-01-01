@@ -3,6 +3,7 @@ module xpenetration
 go 1.24.0
 
 require (
+	github.com/backkem/spake2-go v0.0.1
 	github.com/go-acme/lego/v4 v4.20.4
 	github.com/hashicorp/yamux v0.1.2
 	golang.org/x/crypto v0.46.0
@@ -11,7 +12,6 @@ require (
 
 require (
 	github.com/aliyun/alibaba-cloud-sdk-go v1.63.47 // indirect
-	github.com/backkem/spake2-go v0.0.1 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/cloudflare/cloudflare-go v0.108.0 // indirect
 	github.com/go-jose/go-jose/v4 v4.0.4 // indirect

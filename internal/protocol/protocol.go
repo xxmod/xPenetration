@@ -14,22 +14,24 @@ import (
 
 // 消息类型定义
 const (
-	MsgTypeAuth          uint8 = 1  // 认证请求
-	MsgTypeAuthResp      uint8 = 2  // 认证响应
-	MsgTypeTunnelConfig  uint8 = 3  // 隧道配置下发
-	MsgTypeNewConnection uint8 = 4  // 新连接通知
-	MsgTypeData          uint8 = 5  // 数据传输
-	MsgTypeHeartbeat     uint8 = 6  // 心跳
-	MsgTypeHeartbeatAck  uint8 = 7  // 心跳确认
-	MsgTypeDisconnect    uint8 = 8  // 断开连接
-	MsgTypeError         uint8 = 9  // 错误消息
-	MsgTypeConnReady     uint8 = 10 // 连接就绪
-	MsgTypeUDPData       uint8 = 11 // UDP数据传输（通过TCP隧道，备用方法）
-	MsgTypeClientError   uint8 = 12 // 客户端错误上报
-	MsgTypeAuthInit      uint8 = 13 // SPAKE2 认证初始化
-	MsgTypeAuthExchange  uint8 = 14 // SPAKE2 认证交换
-	MsgTypeAuthConfirm   uint8 = 15 // SPAKE2 认证确认
-	MsgTypeAuthResult    uint8 = 16 // SPAKE2 认证结果
+	MsgTypeAuth           uint8 = 1  // 认证请求
+	MsgTypeAuthResp       uint8 = 2  // 认证响应
+	MsgTypeTunnelConfig   uint8 = 3  // 隧道配置下发
+	MsgTypeNewConnection  uint8 = 4  // 新连接通知
+	MsgTypeData           uint8 = 5  // 数据传输
+	MsgTypeHeartbeat      uint8 = 6  // 心跳
+	MsgTypeHeartbeatAck   uint8 = 7  // 心跳确认
+	MsgTypeDisconnect     uint8 = 8  // 断开连接
+	MsgTypeError          uint8 = 9  // 错误消息
+	MsgTypeConnReady      uint8 = 10 // 连接就绪
+	MsgTypeUDPData        uint8 = 11 // UDP数据传输（通过TCP隧道，备用方法）
+	MsgTypeClientError    uint8 = 12 // 客户端错误上报
+	MsgTypeAuthInit       uint8 = 13 // SPAKE2 认证初始化
+	MsgTypeAuthExchange   uint8 = 14 // SPAKE2 认证交换
+	MsgTypeAuthConfirm    uint8 = 15 // SPAKE2 认证确认
+	MsgTypeAuthResult     uint8 = 16 // SPAKE2 认证结果
+	MsgTypeRequestTunnels uint8 = 17 // 自管模式：在加密控制流中提交 TunnelConfig
+	MsgTypeTunnelsReady   uint8 = 18 // 所有申请端口均已绑定
 )
 
 // UDP模式常量

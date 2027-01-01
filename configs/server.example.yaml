@@ -56,6 +56,10 @@ acme:
 # 客户端配置列表
 # 每个客户端可以配置专属密钥和分配的隧道
 clients:
+  # 客户端自管示例（客户端名称须与客户端配置一致，不要同时配置静态 tunnels）：
+  # - name: "self-managed"
+  #   tunnel_mode: client
+  #   allowed_ports: "18000-18999"  # 或单个端口 "18080"
   # 客户端1：SSH服务穿透（本机）
   - name: "office-pc"
     # 客户端专属密钥（可选，为空则使用全局密钥）

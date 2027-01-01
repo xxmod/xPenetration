@@ -60,12 +60,25 @@ jobs:
           echo "$CHANGELOG" >> $GITHUB_OUTPUT
           echo "$EOF" >> $GITHUB_OUTPUT
 
-      - name: Download Go dependencies
+      - name: Verify Go dependencies
         run: |
-          go mod download
-          go mod tidy
+          go mod tidy -diff
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+
+      - name: Test and vet before release
+        env:
+          GOFLAGS: -mod=readonly
+        run: |
+          go test -count=1 ./...
+          go test -count=1 -tags=acme ./...
+          go vet ./...
+          go vet -tags=acme ./...
+          go test -race -count=1 ./...
 
       - name: Build binaries
+        env:
+          GOFLAGS: -mod=readonly
         run: |
           VERSION=${{ steps.version.outputs.version }}
           LDFLAGS="-X main.version=${VERSION}"

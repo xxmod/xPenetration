@@ -16,6 +16,15 @@ client:
   # 重连间隔（秒）
   reconnect_interval: 5
 
+# 仅当服务端为此客户端开启 tunnel_mode: client 时，取消下列注释。
+# tunnels 与 client 同级。此处的 server_port 是映射端口，不是控制端口。
+# tunnels:
+#   - name: office-web
+#     protocol: tcp
+#     target_ip: 127.0.0.1
+#     client_port: 8080
+#     server_port: 18080
+
 # 日志配置
 log:
   # 日志级别: debug, info, warn, error

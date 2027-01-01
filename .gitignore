@@ -17,6 +17,8 @@ Thumbs.db
 logs/
 
 # Config files with secrets
+/server.yaml
+/client.yaml
 configs/server.yaml
 configs/client.yaml
 
@@ -29,7 +31,6 @@ configs/client.yaml
 
 # Go
 vendor/
-go.sum
 
 # Test
 coverage.out

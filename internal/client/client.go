@@ -1,10 +1,13 @@
 package client
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -18,23 +21,28 @@ import (
 
 // Client 客户端结构
 type Client struct {
+	config *config.ClientConnConfig
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.RWMutex
+	active *clientSession
+}
+
+// 每次重连独立持有控制流、密钥和 UDP 会话；旧协程不能再访问新连接。
+type clientSession struct {
 	config            *config.ClientConnConfig
-	conn              net.Conn
 	session           *yamux.Session // yamux多路复用会话
 	controlStream     net.Conn       // 控制流（心跳、UDP数据等）
 	clientID          string
 	tunnels           []protocol.Tunnel
-	udpConns          map[int]*UDPConnInfo // clientPort -> UDP connection info
+	udpConns          map[int]*UDPConnInfo // serverPort -> UDP connection info
 	nativeUDPConn     *net.UDPConn         // 与服务端的原生UDP传输连接
 	serverUDPAddr     *net.UDPAddr         // 服务端UDP地址
 	encryptionEnabled bool
 	encryptionKey     []byte
-	udpAuthKey        []byte // UDP注册包HMAC认证密钥
-	mu                sync.RWMutex
+	udpAuthKey        []byte       // UDP注册包HMAC认证密钥
 	udpMu             sync.RWMutex // UDP专用锁，减少锁竞争
-	running           bool
-	connected         bool
-	stopChan          chan struct{}
+	closeOnce         sync.Once
 }
 
 const (
@@ -71,44 +79,50 @@ type UDPSession struct {
 
 // NewClient 创建新的客户端
 func NewClient(cfg *config.ClientConnConfig) *Client {
-	return &Client{
-		config:   cfg,
-		udpConns: make(map[int]*UDPConnInfo),
-		stopChan: make(chan struct{}),
-	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Client{config: cfg, ctx: ctx, cancel: cancel}
 }
 
 // Start 启动客户端
 func (c *Client) Start() error {
-	c.running = true
-
-	for c.running {
-		if err := c.connect(); err != nil {
+	if c.config.Tunnels != nil {
+		if err := config.PrepareClientTunnels(c.config.Tunnels); err != nil {
+			return err
+		}
+	}
+	for c.ctx.Err() == nil {
+		s := &clientSession{config: c.config}
+		if err := s.connect(c.ctx); err != nil {
+			if c.ctx.Err() != nil {
+				return nil
+			}
 			log.Printf("[Client] Connection failed: %v", err)
 			if !c.config.Client.AutoReconnect {
 				return err
 			}
-			log.Printf("[Client] Reconnecting in %d seconds...", c.config.Client.ReconnectInterval)
-			time.Sleep(time.Duration(c.config.Client.ReconnectInterval) * time.Second)
-			continue
-		}
-
-		// 处理控制消息和接受新的stream
-		c.handleSession()
-
-		// 连接断开
-		c.connected = false
-		c.cleanup()
-
-		if !c.running {
-			break
-		}
-
-		if c.config.Client.AutoReconnect {
-			log.Printf("[Client] Reconnecting in %d seconds...", c.config.Client.ReconnectInterval)
-			time.Sleep(time.Duration(c.config.Client.ReconnectInterval) * time.Second)
 		} else {
+			c.mu.Lock()
+			if c.ctx.Err() != nil {
+				c.mu.Unlock()
+				s.cleanup()
+				return nil
+			}
+			c.active = s
+			c.mu.Unlock()
+			s.handleSession()
+			c.mu.Lock()
+			c.active = nil
+			c.mu.Unlock()
+			s.cleanup()
+		}
+		if !c.config.Client.AutoReconnect || c.ctx.Err() != nil {
 			break
+		}
+		log.Printf("[Client] Reconnecting in %d seconds...", c.config.Client.ReconnectInterval)
+		select {
+		case <-time.After(time.Duration(c.config.Client.ReconnectInterval) * time.Second):
+		case <-c.ctx.Done():
+			return nil
 		}
 	}
 
@@ -116,16 +130,19 @@ func (c *Client) Start() error {
 }
 
 // connect 连接到服务端
-func (c *Client) connect() error {
+func (c *clientSession) connect(ctx context.Context) error {
 	addr := fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, c.config.Client.ServerPort)
 	log.Printf("[Client] Connecting to %s...", addr)
 
-	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %v", err)
 	}
 
-	c.conn = conn
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	c.udpConns = make(map[int]*UDPConnInfo)
 
 	clientID, encryptionEnabled, sharedKey, err := c.performPAKEAuth(conn)
 	if err != nil {
@@ -151,29 +168,26 @@ func (c *Client) connect() error {
 		return fmt.Errorf("failed to receive tunnel config: %v", err)
 	}
 
-	if msg.Type != protocol.MsgTypeTunnelConfig {
+	managed := msg.Type == protocol.MsgTypeRequestTunnels
+	if managed != (len(c.config.Tunnels) > 0) {
 		conn.Close()
-		return fmt.Errorf("unexpected message type: %d", msg.Type)
+		return fmt.Errorf("隧道模式不匹配：服务端 tunnel_mode: client 必须与客户端顶层 tunnels 同时启用")
 	}
-
-	tunnelConfig, err := protocol.ParseTunnelConfig(msg.Payload)
-	if err != nil {
-		conn.Close()
-		return fmt.Errorf("failed to parse tunnel config: %v", err)
-	}
-
-	c.tunnels = tunnelConfig.Tunnels
-	conn.SetReadDeadline(time.Time{})
-
-	log.Printf("[Client] Received %d tunnel configurations:", len(c.tunnels))
-	for _, t := range c.tunnels {
-		udpMode := protocol.GetUDPMode(t.UDPMode)
-		if t.Protocol == "udp" {
-			log.Printf("[Client]   - %s: local port %d -> server port %d (UDP mode: %s)", t.Name, t.ClientPort, t.ServerPort, udpMode)
-		} else {
-			log.Printf("[Client]   - %s: local port %d -> server port %d", t.Name, t.ClientPort, t.ServerPort)
+	if managed {
+		c.tunnels = c.config.Tunnels
+	} else {
+		if msg.Type != protocol.MsgTypeTunnelConfig {
+			conn.Close()
+			return fmt.Errorf("unexpected message type: %d", msg.Type)
 		}
+		tunnelConfig, err := protocol.ParseTunnelConfig(msg.Payload)
+		if err != nil {
+			conn.Close()
+			return fmt.Errorf("failed to parse tunnel config: %v", err)
+		}
+		c.tunnels = tunnelConfig.Tunnels
 	}
+	conn.SetReadDeadline(time.Time{})
 
 	// 创建yamux客户端会话（客户端作为yamux客户端）
 	yamuxConfig := yamux.DefaultConfig()
@@ -205,8 +219,15 @@ func (c *Client) connect() error {
 	}
 	c.controlStream = securedControl
 
-	c.connected = true
-
+	if managed {
+		if err := registerTunnels(securedControl, c.tunnels); err != nil {
+			session.Close()
+			return err
+		}
+	}
+	for _, t := range c.tunnels {
+		log.Printf("[Client] Tunnel %s: local port %d -> server port %d (%s)", t.Name, t.ClientPort, t.ServerPort, t.Protocol)
+	}
 	// 检查是否有原生UDP隧道，如果有则启动原生UDP传输
 	hasNativeUDP := false
 	for _, t := range c.tunnels {
@@ -227,7 +248,32 @@ func (c *Client) connect() error {
 	return nil
 }
 
-func (c *Client) performPAKEAuth(conn net.Conn) (string, bool, []byte, error) {
+func registerTunnels(control net.Conn, tunnels []protocol.Tunnel) error {
+	control.SetDeadline(time.Now().Add(15 * time.Second))
+	defer control.SetDeadline(time.Time{})
+	request, err := protocol.NewTunnelConfig(tunnels)
+	if err != nil {
+		return err
+	}
+	if err := protocol.SendMessage(control, request); err != nil {
+		return fmt.Errorf("发送隧道申请失败: %w", err)
+	}
+	resp, err := protocol.DecodeMessage(control)
+	if err != nil {
+		return fmt.Errorf("读取隧道申请结果失败: %w", err)
+	}
+	if resp.Type == protocol.MsgTypeError {
+		if rejection, err := protocol.ParseErrorMessage(resp.Payload); err == nil {
+			return fmt.Errorf("服务端拒绝隧道申请: %s", rejection.Message)
+		}
+	}
+	if resp.Type != protocol.MsgTypeTunnelsReady {
+		return fmt.Errorf("未收到服务端隧道确认")
+	}
+	return nil
+}
+
+func (c *clientSession) performPAKEAuth(conn net.Conn) (string, bool, []byte, error) {
 	spakeClient := spake2.NewClient([]byte(c.config.Client.SecretKey), spakeOptionsForClient(c.config.Client.ClientName))
 	clientMsg, err := spakeClient.Start()
 	if err != nil {
@@ -297,47 +343,39 @@ func (c *Client) performPAKEAuth(conn net.Conn) (string, bool, []byte, error) {
 }
 
 // heartbeatLoop 心跳循环
-func (c *Client) heartbeatLoop() {
+func (c *clientSession) heartbeatLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			if !c.connected {
-				return
-			}
 			c.sendHeartbeat()
-		case <-c.stopChan:
+		case <-c.session.CloseChan():
 			return
 		}
 	}
 }
 
 // sendHeartbeat 发送心跳
-func (c *Client) sendHeartbeat() {
+func (c *clientSession) sendHeartbeat() {
 	msg, err := protocol.NewHeartbeat(time.Now().Unix())
 	if err != nil {
 		return
 	}
-	c.mu.RLock()
-	stream := c.controlStream
-	c.mu.RUnlock()
-	if stream != nil {
-		protocol.SendMessage(stream, msg)
-	}
+	protocol.SendMessage(c.controlStream, msg)
 }
 
 // handleSession 处理yamux会话，接受服务端发起的stream
-func (c *Client) handleSession() {
+func (c *clientSession) handleSession() {
 	// 启动控制流处理协程
 	go c.handleControlStream()
 
 	// 接受服务端发起的数据流（每个外部连接一个stream）
-	for c.running && c.connected {
+	for {
 		stream, err := c.session.Accept()
 		if err != nil {
-			if c.running && c.connected {
+			if !c.session.IsClosed() {
 				log.Printf("[Client] Failed to accept stream: %v", err)
 			}
 			return
@@ -349,11 +387,12 @@ func (c *Client) handleSession() {
 }
 
 // handleControlStream 处理控制流消息（心跳确认、UDP数据等）
-func (c *Client) handleControlStream() {
-	for c.running && c.connected {
+func (c *clientSession) handleControlStream() {
+	defer c.session.Close() // 控制流失效时唤醒 Accept，触发重新注册。
+	for {
 		msg, err := protocol.DecodeMessage(c.controlStream)
 		if err != nil {
-			if c.running && c.connected {
+			if !c.session.IsClosed() {
 				log.Printf("[Client] Failed to read control message: %v", err)
 			}
 			return
@@ -373,7 +412,7 @@ func (c *Client) handleControlStream() {
 }
 
 // handleDataStream 处理单个数据流（对应一个外部TCP连接）
-func (c *Client) handleDataStream(stream net.Conn) {
+func (c *clientSession) handleDataStream(stream net.Conn) {
 	defer stream.Close()
 
 	// 首先读取连接信息
@@ -394,6 +433,20 @@ func (c *Client) handleDataStream(stream net.Conn) {
 		return
 	}
 
+	// 自管模式只允许本地声明的 TCP 目标，不接受服务端临时改写 IP 或端口。
+	if len(c.config.Tunnels) > 0 {
+		matched := false
+		for _, t := range c.config.Tunnels {
+			if t.Protocol == "tcp" && t.Name == nc.TunnelName {
+				nc.TargetIP, nc.ClientPort = t.TargetIP, t.ClientPort
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return
+		}
+	}
 	log.Printf("[Client] New connection request: %s -> local port %d", nc.ConnID, nc.ClientPort)
 
 	// 连接到本地服务（或局域网内其他设备）
@@ -401,7 +454,7 @@ func (c *Client) handleDataStream(stream net.Conn) {
 	if targetIP == "" {
 		targetIP = "127.0.0.1"
 	}
-	localAddr := fmt.Sprintf("%s:%d", targetIP, nc.ClientPort)
+	localAddr := net.JoinHostPort(targetIP, strconv.Itoa(nc.ClientPort))
 	localConn, err := net.DialTimeout("tcp", localAddr, 5*time.Second)
 	if err != nil {
 		errMsg := fmt.Sprintf("Failed to connect to local service %s: %v", localAddr, err)
@@ -409,7 +462,7 @@ func (c *Client) handleDataStream(stream net.Conn) {
 		// 发送失败响应
 		readyMsg, _ := protocol.NewConnReadyMessage(nc.ConnID, false, err.Error())
 		protocol.SendMessage(stream, readyMsg)
-		c.ReportError("connection", errMsg)
+		c.reportError("connection", errMsg)
 		return
 	}
 	defer localConn.Close()
@@ -460,7 +513,7 @@ func (c *Client) handleDataStream(stream net.Conn) {
 }
 
 // handleError 处理错误消息
-func (c *Client) handleError(msg *protocol.Message) {
+func (c *clientSession) handleError(msg *protocol.Message) {
 	em, err := protocol.ParseErrorMessage(msg.Payload)
 	if err != nil {
 		return
@@ -469,7 +522,7 @@ func (c *Client) handleError(msg *protocol.Message) {
 }
 
 // startNativeUDPTransport 启动原生UDP传输
-func (c *Client) startNativeUDPTransport() error {
+func (c *clientSession) startNativeUDPTransport() error {
 	// 解析服务端UDP地址
 	serverUDPAddr := fmt.Sprintf("%s:%d", c.config.Client.ServerAddr, c.config.Client.ServerUDPPort)
 	udpAddr, err := net.ResolveUDPAddr("udp", serverUDPAddr)
@@ -492,14 +545,13 @@ func (c *Client) startNativeUDPTransport() error {
 	conn.SetReadBuffer(protocol.UDPReadBufferSize)
 	conn.SetWriteBuffer(protocol.UDPWriteBufferSize)
 
-	c.mu.Lock()
 	c.nativeUDPConn = conn
 	c.serverUDPAddr = udpAddr
-	c.mu.Unlock()
 
 	log.Printf("[Client] Native UDP transport connected to %s (buffer: %dKB)", serverUDPAddr, protocol.UDPReadBufferSize/1024)
 
-	// 启动定期发送注册包的goroutine（每30分钟发送一次，因为IP和端口可能会变化）
+	// 首次注册先于处理控制流中的 UDP 数据，之后按会话定期保活。
+	c.sendUDPRegisterPacket()
 	go c.udpRegisterLoop()
 
 	// 启动接收服务端UDP数据的goroutine
@@ -509,10 +561,7 @@ func (c *Client) startNativeUDPTransport() error {
 }
 
 // udpRegisterLoop 定期发送UDP注册包（NAT保活）
-func (c *Client) udpRegisterLoop() {
-	// 先立即发送一次注册包
-	c.sendUDPRegisterPacket()
-
+func (c *clientSession) udpRegisterLoop() {
 	// 每30秒发送一次注册包，保持NAT穿透状态
 	// 大多数NAT设备的UDP映射超时时间在30秒-2分钟之间
 	ticker := time.NewTicker(protocol.UDPKeepaliveInterval)
@@ -521,50 +570,34 @@ func (c *Client) udpRegisterLoop() {
 	for {
 		select {
 		case <-ticker.C:
-			if !c.running || !c.connected {
-				return
-			}
 			c.sendUDPRegisterPacket()
-		case <-c.stopChan:
+		case <-c.session.CloseChan():
 			return
 		}
 	}
 }
 
 // sendUDPRegisterPacket 发送UDP注册包
-func (c *Client) sendUDPRegisterPacket() {
-	c.mu.RLock()
-	conn := c.nativeUDPConn
-	addr := c.serverUDPAddr
-	c.mu.RUnlock()
-
-	if conn == nil || addr == nil {
-		return
-	}
-
-	c.mu.RLock()
-	authKey := c.udpAuthKey
-	c.mu.RUnlock()
-
-	registerPkt := protocol.EncodeNativeUDPRegisterPacket(c.config.Client.ClientName, authKey)
-	_, err := conn.WriteToUDP(registerPkt, addr)
-	if err != nil && c.connected {
+func (c *clientSession) sendUDPRegisterPacket() {
+	registerPkt := protocol.EncodeNativeUDPRegisterPacket(c.config.Client.ClientName, c.udpAuthKey)
+	_, err := c.nativeUDPConn.WriteToUDP(registerPkt, c.serverUDPAddr)
+	if err != nil && !c.session.IsClosed() {
 		log.Printf("[Client] Warning: Failed to send UDP register packet: %v", err)
 	}
 }
 
 // handleNativeUDPFromServer 处理来自服务端的原生UDP数据
-func (c *Client) handleNativeUDPFromServer() {
+func (c *clientSession) handleNativeUDPFromServer() {
 	buf := make([]byte, 65535)
 
-	for c.running && c.connected {
+	for !c.session.IsClosed() {
 		c.nativeUDPConn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		n, _, err := c.nativeUDPConn.ReadFromUDP(buf)
 		if err != nil {
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 				continue
 			}
-			if c.running && c.connected {
+			if !c.session.IsClosed() {
 				log.Printf("[Client] Native UDP read error: %v", err)
 			}
 			return
@@ -594,21 +627,21 @@ func (c *Client) handleNativeUDPFromServer() {
 }
 
 // handleNativeUDPData 处理原生UDP数据
-func (c *Client) handleNativeUDPData(pkt *protocol.NativeUDPPacket) {
+func (c *clientSession) handleNativeUDPData(pkt *protocol.NativeUDPPacket) {
 	// 获取或创建隧道的UDP连接管理器
 	c.udpMu.RLock()
-	connInfo, exists := c.udpConns[pkt.ClientPort]
+	connInfo, exists := c.udpConns[pkt.ServerPort]
 	c.udpMu.RUnlock()
 
 	if !exists {
 		c.udpMu.Lock()
 		// 双重检查
-		connInfo, exists = c.udpConns[pkt.ClientPort]
+		connInfo, exists = c.udpConns[pkt.ServerPort]
 		if !exists {
 			// 查找对应的隧道配置
 			var tunnel *protocol.Tunnel
 			for i := range c.tunnels {
-				if c.tunnels[i].ClientPort == pkt.ClientPort {
+				if c.tunnels[i].Protocol == "udp" && c.tunnels[i].ServerPort == pkt.ServerPort && c.tunnels[i].ClientPort == pkt.ClientPort {
 					tunnel = &c.tunnels[i]
 					break
 				}
@@ -632,7 +665,7 @@ func (c *Client) handleNativeUDPData(pkt *protocol.NativeUDPPacket) {
 				TargetIP:   targetIP,
 				sessions:   make(map[string]*UDPSession),
 			}
-			c.udpConns[pkt.ClientPort] = connInfo
+			c.udpConns[pkt.ServerPort] = connInfo
 			log.Printf("[Client] Created UDP tunnel manager for port %d (native mode)", pkt.ClientPort)
 
 			// 启动会话清理协程
@@ -665,7 +698,7 @@ func (c *Client) handleNativeUDPData(pkt *protocol.NativeUDPPacket) {
 }
 
 // getOrCreateUDPSession 获取或创建UDP会话
-func (c *Client) getOrCreateUDPSession(connInfo *UDPConnInfo, remoteAddr string) *UDPSession {
+func (c *clientSession) getOrCreateUDPSession(connInfo *UDPConnInfo, remoteAddr string) *UDPSession {
 	connInfo.mu.RLock()
 	session, exists := connInfo.sessions[remoteAddr]
 	connInfo.mu.RUnlock()
@@ -680,6 +713,9 @@ func (c *Client) getOrCreateUDPSession(connInfo *UDPConnInfo, remoteAddr string)
 
 	connInfo.mu.Lock()
 	defer connInfo.mu.Unlock()
+	if c.session.IsClosed() {
+		return nil
+	}
 
 	// 双重检查
 	session, exists = connInfo.sessions[remoteAddr]
@@ -689,7 +725,7 @@ func (c *Client) getOrCreateUDPSession(connInfo *UDPConnInfo, remoteAddr string)
 	}
 
 	// 为此远程地址创建新的本地UDP连接
-	localAddr := fmt.Sprintf("%s:%d", connInfo.TargetIP, connInfo.ClientPort)
+	localAddr := net.JoinHostPort(connInfo.TargetIP, strconv.Itoa(connInfo.ClientPort))
 	udpAddr, err := net.ResolveUDPAddr("udp", localAddr)
 	if err != nil {
 		log.Printf("[Client] Failed to resolve UDP address %s: %v", localAddr, err)
@@ -717,10 +753,10 @@ func (c *Client) getOrCreateUDPSession(connInfo *UDPConnInfo, remoteAddr string)
 }
 
 // forwardUDPSessionResponse 转发单个UDP会话的响应
-func (c *Client) forwardUDPSessionResponse(connInfo *UDPConnInfo, session *UDPSession) {
+func (c *clientSession) forwardUDPSessionResponse(connInfo *UDPConnInfo, session *UDPSession) {
 	buf := make([]byte, 65535)
 
-	for c.running && c.connected {
+	for !c.session.IsClosed() {
 		session.Conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		n, err := session.Conn.Read(buf)
 		if err != nil {
@@ -734,7 +770,9 @@ func (c *Client) forwardUDPSessionResponse(connInfo *UDPConnInfo, session *UDPSe
 				}
 				continue
 			}
-			log.Printf("[Client] UDP session read error for %s: %v", session.RemoteAddr, err)
+			if !errors.Is(err, net.ErrClosed) {
+				log.Printf("[Client] UDP session read error for %s: %v", session.RemoteAddr, err)
+			}
 			return
 		}
 
@@ -749,7 +787,7 @@ func (c *Client) forwardUDPSessionResponse(connInfo *UDPConnInfo, session *UDPSe
 }
 
 // sendUDPResponse 发送UDP响应到服务端
-func (c *Client) sendUDPResponse(connInfo *UDPConnInfo, remoteAddr string, data []byte) {
+func (c *clientSession) sendUDPResponse(connInfo *UDPConnInfo, remoteAddr string, data []byte) {
 	payload := data
 	if c.encryptionEnabled {
 		encrypted, err := secure.EncryptBytes(data, c.encryptionKey)
@@ -775,9 +813,7 @@ func (c *Client) sendUDPResponse(connInfo *UDPConnInfo, remoteAddr string, data 
 
 	if useNativeUDP {
 		// 原生UDP传输
-		c.mu.RLock()
 		_, err := c.nativeUDPConn.WriteToUDP(pktData, c.serverUDPAddr)
-		c.mu.RUnlock()
 		if err != nil {
 			useNativeUDP = false
 		}
@@ -791,28 +827,20 @@ func (c *Client) sendUDPResponse(connInfo *UDPConnInfo, remoteAddr string, data 
 			return
 		}
 
-		c.mu.RLock()
-		stream := c.controlStream
-		c.mu.RUnlock()
-		if stream != nil {
-			if err := protocol.SendMessage(stream, msg); err != nil {
-				log.Printf("[Client] Failed to send UDP response to server: %v", err)
-			}
+		if err := protocol.SendMessage(c.controlStream, msg); err != nil {
+			log.Printf("[Client] Failed to send UDP response to server: %v", err)
 		}
 	}
 }
 
 // cleanupUDPSessions 定期清理过期的UDP会话
-func (c *Client) cleanupUDPSessions(connInfo *UDPConnInfo) {
+func (c *clientSession) cleanupUDPSessions(connInfo *UDPConnInfo) {
 	ticker := time.NewTicker(protocol.UDPCleanupInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			if !c.running || !c.connected {
-				return
-			}
 			now := time.Now()
 			connInfo.mu.Lock()
 			for addr, session := range connInfo.sessions {
@@ -823,14 +851,14 @@ func (c *Client) cleanupUDPSessions(connInfo *UDPConnInfo) {
 				}
 			}
 			connInfo.mu.Unlock()
-		case <-c.stopChan:
+		case <-c.session.CloseChan():
 			return
 		}
 	}
 }
 
 // handleUDPData 处理服务端发来的UDP数据（TCP封装模式，备用方法）
-func (c *Client) handleUDPData(msg *protocol.Message) {
+func (c *clientSession) handleUDPData(msg *protocol.Message) {
 	udm, err := protocol.ParseUDPDataMessage(msg.Payload)
 	if err != nil {
 		log.Printf("[Client] Failed to parse UDP data message: %v", err)
@@ -847,50 +875,41 @@ func (c *Client) handleUDPData(msg *protocol.Message) {
 		data = plain
 	}
 
-	// 获取或创建隧道的UDP连接管理器
+	// 以服务端端口区分同一本地端口、不同目标 IP 的映射。
+	var tunnel *protocol.Tunnel
+	for i := range c.tunnels {
+		t := &c.tunnels[i]
+		if t.Protocol == "udp" && t.Name == udm.TunnelName && t.ClientPort == udm.ClientPort {
+			tunnel = t
+			break
+		}
+	}
+	if tunnel == nil {
+		return
+	}
 	c.udpMu.RLock()
-	connInfo, exists := c.udpConns[udm.ClientPort]
+	connInfo, exists := c.udpConns[tunnel.ServerPort]
 	c.udpMu.RUnlock()
 
 	if !exists {
 		c.udpMu.Lock()
 		// 双重检查
-		connInfo, exists = c.udpConns[udm.ClientPort]
+		connInfo, exists = c.udpConns[tunnel.ServerPort]
 		if !exists {
-			// 查找对应的隧道配置
-			var tunnel *protocol.Tunnel
-			for i := range c.tunnels {
-				if c.tunnels[i].Name == udm.TunnelName {
-					tunnel = &c.tunnels[i]
-					break
-				}
-			}
-
-			// 创建新的UDP隧道管理器
-			targetIP := ""
-			if tunnel != nil {
-				targetIP = tunnel.TargetIP
-			}
+			targetIP := tunnel.TargetIP
 			if targetIP == "" {
 				targetIP = "127.0.0.1"
-			}
-
-			serverPort := 0
-			udpMode := protocol.UDPModeTCP
-			if tunnel != nil {
-				serverPort = tunnel.ServerPort
-				udpMode = protocol.GetUDPMode(tunnel.UDPMode)
 			}
 
 			connInfo = &UDPConnInfo{
 				TunnelName: udm.TunnelName,
 				ClientPort: udm.ClientPort,
-				ServerPort: serverPort,
-				UDPMode:    udpMode,
+				ServerPort: tunnel.ServerPort,
+				UDPMode:    protocol.GetUDPMode(tunnel.UDPMode),
 				TargetIP:   targetIP,
 				sessions:   make(map[string]*UDPSession),
 			}
-			c.udpConns[udm.ClientPort] = connInfo
+			c.udpConns[tunnel.ServerPort] = connInfo
 			log.Printf("[Client] Created UDP tunnel manager for port %d (TCP fallback mode)", udm.ClientPort)
 
 			// 启动会话清理协程
@@ -913,82 +932,69 @@ func (c *Client) handleUDPData(msg *protocol.Message) {
 }
 
 // cleanup 清理资源
-func (c *Client) cleanup() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// 关闭所有本地UDP连接和会话
-	c.udpMu.Lock()
-	for _, connInfo := range c.udpConns {
-		connInfo.mu.Lock()
-		for _, session := range connInfo.sessions {
-			session.Conn.Close()
-		}
-		connInfo.sessions = nil
-		connInfo.mu.Unlock()
-	}
-	c.udpConns = make(map[int]*UDPConnInfo)
-	c.udpMu.Unlock()
-
-	// 关闭原生UDP传输连接
-	if c.nativeUDPConn != nil {
-		c.nativeUDPConn.Close()
-		c.nativeUDPConn = nil
-	}
-	c.serverUDPAddr = nil
-
-	// 关闭控制流
-	if c.controlStream != nil {
-		c.controlStream.Close()
-		c.controlStream = nil
-	}
-
-	// 关闭yamux会话（会自动关闭所有stream）
-	if c.session != nil {
+func (c *clientSession) cleanup() {
+	c.closeOnce.Do(func() {
 		c.session.Close()
-		c.session = nil
-	}
+		if c.nativeUDPConn != nil {
+			c.nativeUDPConn.Close()
+		}
+		c.udpMu.Lock()
+		defer c.udpMu.Unlock()
+		for _, info := range c.udpConns {
+			info.mu.Lock()
+			for _, session := range info.sessions {
+				session.Conn.Close()
+			}
+			clear(info.sessions)
+			info.mu.Unlock()
+		}
+	})
+}
 
-	// 关闭服务端连接
-	if c.conn != nil {
-		c.conn.Close()
-		c.conn = nil
-	}
+func (c *Client) current() *clientSession {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.active
 }
 
 // Stop 停止客户端
 func (c *Client) Stop() {
-	c.running = false
-	close(c.stopChan)
-	c.cleanup()
+	c.cancel()
+	if s := c.current(); s != nil {
+		s.cleanup()
+	}
 }
 
 // IsConnected 是否已连接
 func (c *Client) IsConnected() bool {
-	return c.connected
+	s := c.current()
+	return s != nil && !s.session.IsClosed()
 }
 
 // GetTunnels 获取隧道配置
 func (c *Client) GetTunnels() []protocol.Tunnel {
-	return c.tunnels
+	if s := c.current(); s != nil {
+		return append([]protocol.Tunnel(nil), s.tunnels...)
+	}
+	return nil
 }
 
 // GetClientID 获取客户端ID
 func (c *Client) GetClientID() string {
-	return c.clientID
+	if s := c.current(); s != nil {
+		return s.clientID
+	}
+	return ""
 }
 
 // ReportError 上报错误到服务端
 func (c *Client) ReportError(errorType, message string) {
-	c.mu.RLock()
-	stream := c.controlStream
-	connected := c.connected
-	c.mu.RUnlock()
-
-	if !connected || stream == nil {
-		return
+	if s := c.current(); s != nil {
+		s.reportError(errorType, message)
 	}
+}
 
+func (c *clientSession) reportError(errorType, message string) {
 	msg, err := protocol.NewClientErrorReport(
 		c.config.Client.ClientName,
 		errorType,
@@ -999,5 +1005,5 @@ func (c *Client) ReportError(errorType, message string) {
 		log.Printf("[Client] Failed to create error report: %v", err)
 		return
 	}
-	protocol.SendMessage(stream, msg)
+	protocol.SendMessage(c.controlStream, msg)
 }
