@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "xPen remote connection",
+    "description": "Edit xPen connection details under Settings. Saving does not connect. Enable the tunnel separately on a DSH Web host configured for HTTPS."
+  }
+}

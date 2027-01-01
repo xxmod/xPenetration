@@ -85,6 +85,12 @@ func NewClient(cfg *config.ClientConnConfig) *Client {
 
 // Start 启动客户端
 func (c *Client) Start() error {
+	return c.StartWithStatus(nil)
+}
+
+// StartWithStatus 在注册成功、连接失败和会话断开时同步通知宿主。
+// 回调不持有客户端锁；true 表示服务端已确认映射，而非仅完成认证。
+func (c *Client) StartWithStatus(notify func(connected bool)) error {
 	if c.config.Tunnels != nil {
 		if err := config.PrepareClientTunnels(c.config.Tunnels); err != nil {
 			return err
@@ -97,6 +103,9 @@ func (c *Client) Start() error {
 				return nil
 			}
 			log.Printf("[Client] Connection failed: %v", err)
+			if notify != nil {
+				notify(false)
+			}
 			if !c.config.Client.AutoReconnect {
 				return err
 			}
@@ -109,11 +118,17 @@ func (c *Client) Start() error {
 			}
 			c.active = s
 			c.mu.Unlock()
+			if notify != nil {
+				notify(true)
+			}
 			s.handleSession()
 			c.mu.Lock()
 			c.active = nil
 			c.mu.Unlock()
 			s.cleanup()
+			if notify != nil && c.ctx.Err() == nil {
+				notify(false)
+			}
 		}
 		if !c.config.Client.AutoReconnect || c.ctx.Err() != nil {
 			break

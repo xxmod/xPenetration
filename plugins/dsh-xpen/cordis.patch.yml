@@ -1,0 +1,8 @@
+- insert:
+    - id: dsh-xpen-settings
+      name: '@xpenetration/dsh-xpen'
+      config: {}
+    - id: dsh-xpen
+      name: '@xpenetration/dsh-xpen/tunnel'
+      disabled: true
+      config: {}

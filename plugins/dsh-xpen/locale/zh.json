@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "xPen 远程连接",
+    "description": "在「设置」中填写 xPen 连接参数。保存不会连接；仅在配置好 HTTPS 的 DSH Web 中单独启用隧道。"
+  }
+}

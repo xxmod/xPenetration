@@ -1,0 +1,16 @@
+# 复制到工作区外，用 dsh web --patch 指定。只写环境变量名，不要粘贴密钥。
+- id: dsh-xpen
+  disabled: false
+  config:
+    server: 'tunnel.example.com:7000'
+    clientName: 'office-dsh'
+    secretKeyEnv: 'XPEN_DSH_SECRET_KEY'
+
+# 同一次启动时生效；避免 DSH 将含登录凭据的启动链接打印到终端。
+# 此处的主机:端口须同时传给 --trusted-host。证书在本地 DSH Web 配置。
+- id: web-runtime
+  config:
+    publicUrl: 'https://dsh.example.com:18443/'
+    surfaceContext: true
+    openBrowser: true
+    printUrl: false

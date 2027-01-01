@@ -131,6 +131,10 @@ tunnels:
 - 超出授权、占用控制/管理/UDP 传输端口、名称冲突或任意绑定失败，整批拒绝，不回退到另一种模式。授权范围不是预占端口。请另外检查服务器防火墙和目标服务的访问控制。
 - 同名自管客户端不能同时在线。会话结束释放自管端口，下次连接重新申请，映射不写回服务端配置。切回服务端分配时删除 `allowed_ports` 和客户端顶层 `tunnels`，并恢复服务端静态隧道。
 
+### DSH Web 远程连接
+
+[xPen 远程连接插件](plugins/dsh-xpen/README.md) 由 DSH Web 宿主启动内置 Go 客户端，无需另开通用客户端。插件从 DSH 读取本机 HTTPS 监听地址和对外网址，经客户端自管模式申请一条 TCP 映射，保留 DSH 原生登录、设备配对和 WebSocket。安装后默认不连接，参见 [Web 配置示例](plugins/dsh-xpen/profile.example.yml)。
+
 ### ACME 自动证书配置
 
 xPenetration 支持通过 ACME 协议自动申请和续签 SSL 证书（如 Let's Encrypt），可用于 Web 管理界面 HTTPS 和 TLS 隧道。

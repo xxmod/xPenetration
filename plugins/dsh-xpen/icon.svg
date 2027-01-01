@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="xpen-arch" x1="18" y1="6" x2="18" y2="28" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#61B5ED"/><stop offset="1" stop-color="#2463C9"/>
+    </linearGradient>
+  </defs>
+  <path d="M7 26v-9a11 11 0 0 1 22 0v9h-5v-9a6 6 0 0 0-12 0v9Z" fill="url(#xpen-arch)"/>
+  <path d="M18 29V16m-4 4 4-4 4 4" stroke="#22AC9F" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "xPen Web tunnel",
+    "description": "Off by default. Enable only on DSH Web with loopback HTTPS, a public URL and a trusted host. Reads settings on start; a manual patch takes precedence."
+  }
+}
