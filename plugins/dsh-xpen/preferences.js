@@ -1,24 +1,36 @@
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
+import { createVault, slotPattern } from './vault.js'
+import { preferencesRoute } from './settings-api.js'
 
 const requireHost = createRequire(process.env.DSH_INSTALL_DIR
   ? join(process.env.DSH_INSTALL_DIR, 'package.json') : import.meta.url)
 const z = requireHost('@deepseek-ai/schemastery')
 
-// This row has no Web dependency and never reads a key or opens a connection.
+// This row never starts the tunnel. The slot is a random local record locator, not a key.
 export const name = 'dsh-xpen-settings'
 export const Config = z.object({
   server: z.string().max(259).default('').volatile(),
   clientName: z.string().max(255).default('').volatile(),
   secretKeyEnv: z.string().pattern(/^[A-Za-z_][A-Za-z0-9_]*$/).default('XPEN_DSH_SECRET_KEY').volatile(),
+  secretSource: z.string().pattern(/^(?:secure|env)?$/).default('').volatile(),
+  credentialId: z.string().pattern(slotPattern).default('').volatile(),
 })
 
 export function apply(ctx, config) {
-  ctx.provide('xPenPreferences', {
-    read: () => ({
-      server: config.server.get(),
-      clientName: config.clientName.get(),
-      secretKeyEnv: config.secretKeyEnv.get(),
-    }),
+  const read = () => {
+    const server = config.server.get()
+    const clientName = config.clientName.get()
+    const secretKeyEnv = config.secretKeyEnv.get()
+    const credentialId = config.credentialId.get()
+    const legacy = server || clientName || secretKeyEnv !== 'XPEN_DSH_SECRET_KEY' ||
+      Object.hasOwn(ctx.fiber.entry?.options?.config ?? {}, 'secretKeyEnv')
+    const secretSource = config.secretSource.get() || (credentialId ? 'secure' : legacy ? 'env' : '')
+    return { server, clientName, secretKeyEnv, secretSource, credentialId }
+  }
+  ctx.provide('xPenPreferences', { read })
+  ctx.inject(['connection', 'settings'], host => {
+    host.settings.configure({ auto: false }, ctx.fiber)
+    host.connection.fetch.register(preferencesRoute(host.settings, read, createVault()))
   })
 }

@@ -1,6 +1,6 @@
 {
   "name": "@xpenetration/dsh-xpen",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "通过 xPen 客户端自管隧道发布 DSH Web，保留原生 HTTPS 与登录校验。",
   "type": "module",
@@ -17,7 +17,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["preferences.js", "client.js", "index.js", "tunnel.js", "bridge.js", "cordis.patch.yml", "profile.example.yml", "locale/*.json", "icon.svg", "README.md", "bin/dsh-xpen", "bin/dsh-xpen.exe"],
+  "files": ["preferences.js", "settings-api.js", "vault.js", "client.js", "index.js", "tunnel.js", "bridge.js", "cordis.patch.yml", "profile.example.yml", "locale/*.json", "icon.svg", "README.md", "bin/dsh-xpen", "bin/dsh-xpen.exe"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
@@ -28,6 +28,6 @@
   },
   "scripts": {
     "build": "go build -mod=readonly -trimpath -o ./bin/ ../../cmd/dsh-xpen",
-    "test": "node --test --test-isolation=none test/bridge.test.js"
+    "test": "node --test --test-isolation=none test/bridge.test.js test/settings.test.js"
   }
 }
